@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf,
@@ -1497,6 +1497,8 @@ pub async fn run_proxy_server(
 
     // #1 — глобальный cooldown
     let cooldown = Arc::new(CooldownMap::new());
+    // Сброс трекера CF TLS/HTTP при старте сервера
+    reset_cf_conn_tracker();
     // #2 — глобальный blacklist
     let blacklist = Arc::new(WsBlacklist::new());
     // #7 — динамические CF-домены (загрузка из локального кэша или базового списка)
@@ -1962,7 +1964,17 @@ async fn read_client_init(
             return Ok(None);
         };
 
-        let server_hello = build_server_hello(secret, &client_random, &session_id);
+        if !replay_cache_first_seen(&client_random) {
+            logger.log(format!(
+                "[{label}] Fake TLS replay probe detected; masking to {}",
+                config.fake_tls_domain
+            ));
+            proxy_to_masking_domain(stream, client_hello, &config.fake_tls_domain, stats).await?;
+            return Ok(None);
+        }
+
+        let hello_info = parse_client_hello(&client_hello);
+        let server_hello = build_server_hello(secret, &client_random, &session_id, &hello_info);
         let delay_ms = 8 + (rand::thread_rng().next_u32() as u64 % 17);
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         stream.write_all(&server_hello).await?;
@@ -2058,20 +2070,230 @@ fn verify_client_hello(data: &[u8], secret: &[u8]) -> Option<(Vec<u8>, Vec<u8>, 
     Some((client_random, session_id, timestamp))
 }
 
-fn build_server_hello(secret: &[u8], client_random: &[u8], session_id: &[u8]) -> Vec<u8> {
-    let mut sh = vec![
-        0x16, 0x03, 0x03, 0x00, 0x7a, 0x02, 0x00, 0x00, 0x76, 0x03, 0x03,
-    ];
-    sh.extend_from_slice(&[0u8; 32]);
-    sh.push(0x20);
-    sh.extend_from_slice(&session_id[..32]);
-    sh.extend_from_slice(&[
-        0x13, 0x01, 0x00, 0x00, 0x2e, 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20,
-    ]);
-    let mut pubkey = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut pubkey);
-    sh.extend_from_slice(&pubkey);
-    sh.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_KEY_SHARE: u16 = 0x0033;
+const GROUP_X25519: u16 = 0x001d;
+const GROUP_X25519MLKEM768: u16 = 0x11ec;
+const X25519_KEY_LEN: usize = 32;
+const X25519MLKEM768_CLIENT_SHARE_LEN: usize = 1216;
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+const CIPHER_PREFERENCE: [u16; 3] = [0x1301, 0x1303, 0x1302];
+const REPLAY_WINDOW_SECS: u64 = 2 * TIMESTAMP_TOLERANCE + 1;
+const REPLAY_CACHE_SIZE: usize = 65536;
+
+struct ReplayCache {
+    window: Duration,
+    max_size: usize,
+    entries: VecDeque<([u8; 32], Instant)>,
+    seen: HashSet<[u8; 32]>,
+}
+
+impl ReplayCache {
+    fn new(window: Duration, max_size: usize) -> Self {
+        Self {
+            window,
+            max_size,
+            entries: VecDeque::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn first_seen_at(&mut self, client_random: &[u8], now: Instant) -> bool {
+        if client_random.len() != 32 {
+            return false;
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(client_random);
+
+        while let Some((_, exp)) = self.entries.front() {
+            if *exp <= now {
+                if let Some((old_key, _)) = self.entries.pop_front() {
+                    self.seen.remove(&old_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        if self.seen.contains(&key) {
+            return false;
+        }
+
+        if self.entries.len() >= self.max_size {
+            if let Some((old_key, _)) = self.entries.pop_front() {
+                self.seen.remove(&old_key);
+            }
+        }
+
+        self.entries.push_back((key, now + self.window));
+        self.seen.insert(key);
+        true
+    }
+}
+
+static REPLAY_CACHE: OnceLock<Mutex<ReplayCache>> = OnceLock::new();
+
+fn replay_cache_first_seen(client_random: &[u8]) -> bool {
+    let cache = REPLAY_CACHE.get_or_init(|| {
+        Mutex::new(ReplayCache::new(
+            Duration::from_secs(REPLAY_WINDOW_SECS),
+            REPLAY_CACHE_SIZE,
+        ))
+    });
+    cache
+        .lock()
+        .unwrap()
+        .first_seen_at(client_random, Instant::now())
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ClientHelloInfo {
+    cipher_suites: Vec<u16>,
+    key_shares: HashMap<u16, usize>,
+}
+
+fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
+    let bytes: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
+}
+
+fn parse_client_hello(data: &[u8]) -> ClientHelloInfo {
+    let mut pos = 5 + 4 + 2 + 32; // record(5) + hs(4) + version(2) + random(32)
+    let Some(&sid_len) = data.get(pos) else {
+        return ClientHelloInfo::default();
+    };
+    pos += 1 + sid_len as usize;
+
+    let Some(suites_len) = read_u16_be(data, pos) else {
+        return ClientHelloInfo::default();
+    };
+    pos += 2;
+    let suites_end = pos + suites_len as usize;
+    if suites_end > data.len() {
+        return ClientHelloInfo::default();
+    }
+    let mut cipher_suites = Vec::with_capacity(suites_len as usize / 2);
+    let mut off = pos;
+    while off + 2 <= suites_end {
+        if let Some(suite) = read_u16_be(data, off) {
+            cipher_suites.push(suite);
+        }
+        off += 2;
+    }
+    pos = suites_end;
+
+    let Some(&comp_len) = data.get(pos) else {
+        return ClientHelloInfo::default();
+    };
+    pos += 1 + comp_len as usize;
+
+    let Some(ext_total) = read_u16_be(data, pos) else {
+        return ClientHelloInfo::default();
+    };
+    pos += 2;
+    let ext_end = (pos + ext_total as usize).min(data.len());
+    let mut key_shares = HashMap::new();
+
+    while pos + 4 <= ext_end {
+        let Some(ext_type) = read_u16_be(data, pos) else {
+            break;
+        };
+        let Some(ext_len) = read_u16_be(data, pos + 2) else {
+            break;
+        };
+        pos += 4;
+        let next_pos = pos + ext_len as usize;
+        if ext_type == EXT_KEY_SHARE && pos + 2 <= ext_end {
+            if let Some(shares_len) = read_u16_be(data, pos) {
+                let shares_end = (pos + 2 + shares_len as usize).min(ext_end);
+                let mut soff = pos + 2;
+                while soff + 4 <= shares_end {
+                    let Some(group) = read_u16_be(data, soff) else {
+                        break;
+                    };
+                    let Some(key_len) = read_u16_be(data, soff + 2) else {
+                        break;
+                    };
+                    soff += 4 + key_len as usize;
+                    if soff <= shares_end {
+                        key_shares.entry(group).or_insert(key_len as usize);
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+
+    ClientHelloInfo {
+        cipher_suites,
+        key_shares,
+    }
+}
+
+fn select_cipher_suite(info: &ClientHelloInfo) -> u16 {
+    for &suite in &CIPHER_PREFERENCE {
+        if info.cipher_suites.contains(&suite) {
+            return suite;
+        }
+    }
+    CIPHER_PREFERENCE[0]
+}
+
+fn generate_x25519_public_key() -> [u8; X25519_KEY_LEN] {
+    let mut key = [0u8; X25519_KEY_LEN];
+    rand::thread_rng().fill_bytes(&mut key);
+    // Keep top bit clear so the key is a valid Curve25519 field element < 2^255
+    key[X25519_KEY_LEN - 1] &= 0x7f;
+    key
+}
+
+fn server_key_share(info: &ClientHelloInfo) -> (u16, Vec<u8>) {
+    if info.key_shares.get(&GROUP_X25519MLKEM768) == Some(&X25519MLKEM768_CLIENT_SHARE_LEN) {
+        let mut share = vec![0u8; MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN];
+        rand::thread_rng().fill_bytes(&mut share[..MLKEM768_CIPHERTEXT_LEN]);
+        share[MLKEM768_CIPHERTEXT_LEN..].copy_from_slice(&generate_x25519_public_key());
+        (GROUP_X25519MLKEM768, share)
+    } else {
+        (GROUP_X25519, generate_x25519_public_key().to_vec())
+    }
+}
+
+fn build_server_hello(
+    secret: &[u8],
+    client_random: &[u8],
+    session_id: &[u8],
+    info: &ClientHelloInfo,
+) -> Vec<u8> {
+    let (group, key_exchange) = server_key_share(info);
+    let mut extensions = Vec::with_capacity(14 + key_exchange.len());
+    extensions.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+    extensions.extend_from_slice(&2u16.to_be_bytes());
+    extensions.extend_from_slice(&0x0304u16.to_be_bytes());
+    extensions.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+    extensions.extend_from_slice(&((4 + key_exchange.len()) as u16).to_be_bytes());
+    extensions.extend_from_slice(&group.to_be_bytes());
+    extensions.extend_from_slice(&(key_exchange.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&key_exchange);
+
+    let sid_len = session_id.len().min(32);
+    let mut body = Vec::with_capacity(2 + 32 + 1 + sid_len + 2 + 1 + 2 + extensions.len());
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&[0u8; 32]);
+    body.push(sid_len as u8);
+    body.extend_from_slice(&session_id[..sid_len]);
+    body.extend_from_slice(&select_cipher_suite(info).to_be_bytes());
+    body.push(0x00);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(&extensions);
+
+    let body_len_be = (body.len() as u32).to_be_bytes();
+    let msg_len = 4 + body.len();
+    let mut response = Vec::with_capacity(5 + msg_len + 6 + 5 + 160);
+    response.extend_from_slice(&[0x16, 0x03, 0x03]);
+    response.extend_from_slice(&(msg_len as u16).to_be_bytes());
+    response.push(0x02);
+    response.extend_from_slice(&body_len_be[1..4]);
+    response.extend_from_slice(&body);
 
     let ccs = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
     // Modern Fake TLS record size matching telemt (64-160 bytes instead of legacy 1900-2100)
@@ -2079,7 +2301,6 @@ fn build_server_hello(secret: &[u8], client_random: &[u8], session_id: &[u8]) ->
     let mut encrypted_data = vec![0u8; encrypted_size];
     rand::thread_rng().fill_bytes(&mut encrypted_data);
 
-    let mut response = sh;
     response.extend_from_slice(&ccs);
     response.extend_from_slice(&[0x17, 0x03, 0x03]);
     response.extend_from_slice(&(encrypted_size as u16).to_be_bytes());
@@ -2621,57 +2842,24 @@ async fn bridge_fallback(
         }
     }
 
-    // 2. CF Proxy — только для не-test DC
+    // 2. CF Proxy — только для не-test DC (с авто-запоминанием TLS/HTTP и 30с cooldown)
     if !is_test_dc && config.fallback_cfproxy {
         let domains = cfproxy_domains(&config, dc, &cf_domains, &dc_balancer);
-        for domain in domains {
-            logger.log(format!(
-                "fallback: trying Cloudflare proxy {domain} (no_secure={})",
-                config.no_secure
-            ));
-            let ws_res = if config.no_secure {
-                connect_ws_plain(&domain, &domain).await
-            } else {
-                match tokio::time::timeout(
-                    Duration::from_secs(4),
-                    connect_ws_any(&domain, std::slice::from_ref(&domain)),
-                )
-                .await
-                {
-                    Ok(Ok(ws)) => Ok(ws),
-                    Ok(Err(err)) => {
-                        logger.log(format!(
-                            "fallback: CF proxy {domain} TLS failed: {err}; falling back to port 80"
-                        ));
-                        connect_ws_plain(&domain, &domain).await
-                    }
-                    Err(_) => {
-                        logger.log(format!(
-                            "fallback: CF proxy {domain} TLS timed out (4s); falling back to port 80"
-                        ));
-                        connect_ws_plain(&domain, &domain).await
-                    }
-                }
-            };
-            match ws_res {
-                Ok(ws) => {
-                    logger.log(format!("fallback: Cloudflare proxy {domain} connected"));
-                    if let Some(base_domain) = domain.strip_prefix(&format!("kws{dc}.")) {
-                        dc_balancer.set_dc_domain(dc, base_domain.to_string());
-                        stats.set_best_domain(base_domain.to_string(), stats.best_ping_ms());
-                    }
-                    stats.cf_proxy.fetch_add(1, Ordering::Relaxed);
-                    stats.ws.fetch_add(1, Ordering::Relaxed);
-                    return bridge_websocket(
-                        clt_read, clt_write, ws, relay_init, crypto, proto_tag,
-                        stats, logger, label,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    logger.log(format!("fallback: Cloudflare proxy {domain} failed: {err}"));
-                }
+        if let Some((ws, domain)) =
+            connect_cf_domains(&domains, config.no_secure, &logger).await
+        {
+            logger.log(format!("fallback: Cloudflare proxy {domain} connected"));
+            if let Some(base_domain) = domain.strip_prefix(&format!("kws{dc}.")) {
+                dc_balancer.set_dc_domain(dc, base_domain.to_string());
+                stats.set_best_domain(base_domain.to_string(), stats.best_ping_ms());
             }
+            stats.cf_proxy.fetch_add(1, Ordering::Relaxed);
+            stats.ws.fetch_add(1, Ordering::Relaxed);
+            return bridge_websocket(
+                clt_read, clt_write, ws, relay_init, crypto, proto_tag,
+                stats, logger, label,
+            )
+            .await;
         }
     }
 
@@ -2942,5 +3130,266 @@ fn default_dc_ip(dc: i16) -> Option<&'static str> {
         5 => Some("149.154.171.5"),
         203 => Some("91.105.192.100"),
         _ => None,
+    }
+}
+
+const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
+const CF_CONNECT_TIMEOUTS_SECS: [u64; 5] = [3, 3, 5, 5, 10];
+
+struct CfConnTracker {
+    tls_success: u64,
+    plain_success: u64,
+    timeout_until: HashMap<(String, bool), Instant>,
+}
+
+impl CfConnTracker {
+    fn new() -> Self {
+        Self {
+            tls_success: 0,
+            plain_success: 0,
+            timeout_until: HashMap::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tls_success = 0;
+        self.plain_success = 0;
+        self.timeout_until.clear();
+    }
+
+    fn prefers_tls(&self) -> bool {
+        self.tls_success >= self.plain_success
+    }
+
+    fn is_in_cooldown(&mut self, domain: &str, use_tls: bool, now: Instant) -> bool {
+        self.timeout_until.retain(|_, until| *until > now);
+        self.timeout_until
+            .get(&(domain.to_string(), use_tls))
+            .is_some_and(|until| *until > now)
+    }
+
+    fn mark_timeout(&mut self, domain: &str, use_tls: bool, now: Instant) {
+        self.timeout_until.retain(|_, until| *until > now);
+        self.timeout_until
+            .insert((domain.to_string(), use_tls), now + CF_TIMEOUT_COOLDOWN);
+    }
+
+    fn mark_success(&mut self, domain: &str, use_tls: bool) {
+        self.timeout_until.remove(&(domain.to_string(), use_tls));
+        if use_tls {
+            self.tls_success += 1;
+        } else {
+            self.plain_success += 1;
+        }
+    }
+}
+
+static CF_CONN_TRACKER: OnceLock<Mutex<CfConnTracker>> = OnceLock::new();
+
+fn cf_conn_tracker() -> &'static Mutex<CfConnTracker> {
+    CF_CONN_TRACKER.get_or_init(|| Mutex::new(CfConnTracker::new()))
+}
+
+fn reset_cf_conn_tracker() {
+    cf_conn_tracker().lock().unwrap().reset();
+}
+
+async fn connect_cf_single(
+    domain: &str,
+    use_tls: bool,
+    timeout_secs: u64,
+) -> Result<WsStream, (bool, String)> {
+    let fut = async {
+        if use_tls {
+            connect_ws_any(domain, &[domain.to_string()]).await
+        } else {
+            connect_ws_plain(domain, domain).await
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        Ok(Ok(ws)) => Ok(ws),
+        Ok(Err(err)) => Err((false, err)),
+        Err(_) => Err((true, format!("timeout after {timeout_secs}s"))),
+    }
+}
+
+async fn connect_cf_domains(
+    domains: &[String],
+    no_secure: bool,
+    logger: &AppLogger,
+) -> Option<(WsStream, String)> {
+    let mut timeouts = 0usize;
+    let tls_first = !no_secure && cf_conn_tracker().lock().unwrap().prefers_tls();
+
+    for domain in domains {
+        let modes: Vec<bool> = if no_secure {
+            vec![false]
+        } else {
+            vec![tls_first, !tls_first]
+        };
+
+        for use_tls in modes {
+            if timeouts >= CF_CONNECT_TIMEOUTS_SECS.len() {
+                return None;
+            }
+            let now = Instant::now();
+            if cf_conn_tracker()
+                .lock()
+                .unwrap()
+                .is_in_cooldown(domain, use_tls, now)
+            {
+                continue;
+            }
+
+            let timeout_secs = CF_CONNECT_TIMEOUTS_SECS[timeouts];
+            logger.log(format!(
+                "fallback: trying Cloudflare proxy {domain} (tls={use_tls}, timeout={timeout_secs}s)"
+            ));
+
+            match connect_cf_single(domain, use_tls, timeout_secs).await {
+                Ok(ws) => {
+                    cf_conn_tracker()
+                        .lock()
+                        .unwrap()
+                        .mark_success(domain, use_tls);
+                    return Some((ws, domain.clone()));
+                }
+                Err((is_timeout, err)) => {
+                    if is_timeout {
+                        cf_conn_tracker()
+                            .lock()
+                            .unwrap()
+                            .mark_timeout(domain, use_tls, Instant::now());
+                        timeouts += 1;
+                        logger.log(format!(
+                            "fallback: CF proxy {domain} (tls={use_tls}) timed out; 30s cooldown"
+                        ));
+                    } else {
+                        logger.log(format!(
+                            "fallback: CF proxy {domain} (tls={use_tls}) failed: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_client_hello(suites: &[u16], shares: &[(u16, usize)]) -> Vec<u8> {
+        let mut ks_list = Vec::new();
+        for &(group, len) in shares {
+            ks_list.extend_from_slice(&group.to_be_bytes());
+            ks_list.extend_from_slice(&(len as u16).to_be_bytes());
+            ks_list.extend(std::iter::repeat(0x42u8).take(len));
+        }
+
+        let mut extensions = Vec::new();
+        extensions.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+        extensions.extend_from_slice(&((2 + ks_list.len()) as u16).to_be_bytes());
+        extensions.extend_from_slice(&(ks_list.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&ks_list);
+
+        extensions.extend_from_slice(&EXT_SUPPORTED_VERSIONS.to_be_bytes());
+        extensions.extend_from_slice(&3u16.to_be_bytes());
+        extensions.push(2);
+        extensions.extend_from_slice(&0x0304u16.to_be_bytes());
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&[0x03, 0x03]);
+        hello.extend_from_slice(&[0x11u8; 32]);
+        hello.push(32);
+        hello.extend_from_slice(&[0x22u8; 32]);
+        hello.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
+        for &s in suites {
+            hello.extend_from_slice(&s.to_be_bytes());
+        }
+        hello.extend_from_slice(&[1, 0]);
+        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&extensions);
+
+        let hello_len_be = (hello.len() as u32).to_be_bytes();
+        let msg_len = 4 + hello.len();
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(msg_len as u16).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&hello_len_be[1..4]);
+        record.extend_from_slice(&hello);
+        record
+    }
+
+    #[test]
+    fn replay_cache_blocks_duplicate_until_expiry() {
+        let mut cache = ReplayCache::new(Duration::from_secs(10), 4);
+        let t0 = Instant::now();
+        let r1 = [1u8; 32];
+        let r2 = [2u8; 32];
+
+        assert!(cache.first_seen_at(&r1, t0));
+        assert!(!cache.first_seen_at(&r1, t0 + Duration::from_secs(5)));
+        assert!(cache.first_seen_at(&r2, t0 + Duration::from_secs(5)));
+        assert!(cache.first_seen_at(&r1, t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn parse_and_build_server_hello_mirrors_mlkem_and_verifies_hmac() {
+        let secret = [0xabu8; 16];
+        let client_random = [0x33u8; 32];
+        let session_id = [0x44u8; 32];
+        let ch = build_test_client_hello(
+            &[0x1302, 0x1303],
+            &[
+                (GROUP_X25519MLKEM768, X25519MLKEM768_CLIENT_SHARE_LEN),
+                (GROUP_X25519, X25519_KEY_LEN),
+            ],
+        );
+
+        let info = parse_client_hello(&ch);
+        assert_eq!(info.cipher_suites, vec![0x1302, 0x1303]);
+        assert_eq!(
+            info.key_shares.get(&GROUP_X25519MLKEM768),
+            Some(&X25519MLKEM768_CLIENT_SHARE_LEN)
+        );
+
+        let resp = build_server_hello(&secret, &client_random, &session_id, &info);
+        // Verify HMAC over zeroed ServerHello + CCS + AppData
+        let mut zeroed = resp.clone();
+        zeroed[11..43].fill(0);
+        let mut mac = HmacSha256::new_from_slice(&secret).unwrap();
+        mac.update(&client_random);
+        mac.update(&zeroed);
+        let expected = mac.finalize().into_bytes();
+        assert_eq!(&resp[11..43], expected.as_slice());
+
+        // Selected cipher should be 0x1303 (preferred over 0x1302)
+        let cipher = read_u16_be(&resp, 5 + 4 + 2 + 32 + 1 + 32).unwrap();
+        assert_eq!(cipher, 0x1303);
+
+        // ServerHello + CCS(6) + AppData(5 + 64..=160)
+        let sh_rec_len = read_u16_be(&resp, 3).unwrap() as usize;
+        let ccs_off = 5 + sh_rec_len;
+        assert_eq!(&resp[ccs_off..ccs_off + 6], &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        let app_len = read_u16_be(&resp, ccs_off + 6 + 3).unwrap() as usize;
+        assert!((64..=160).contains(&app_len));
+    }
+
+    #[test]
+    fn cf_conn_tracker_prefers_plain_after_plain_success_and_tracks_cooldown() {
+        let mut tracker = CfConnTracker::new();
+        let t0 = Instant::now();
+        assert!(tracker.prefers_tls());
+
+        tracker.mark_timeout("kws2.example.com", true, t0);
+        assert!(tracker.is_in_cooldown("kws2.example.com", true, t0 + Duration::from_secs(10)));
+        assert!(!tracker.is_in_cooldown("kws2.example.com", false, t0 + Duration::from_secs(10)));
+        assert!(!tracker.is_in_cooldown("kws2.example.com", true, t0 + Duration::from_secs(31)));
+
+        tracker.mark_success("kws2.example.com", false);
+        assert!(!tracker.prefers_tls());
     }
 }
